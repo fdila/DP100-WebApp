@@ -79,7 +79,9 @@ const MAGIC_BYTES = Object.freeze({
 export function DP100(Base) {
   return class extends Base {
     settingsQueue = []
-    refreshRate = 10 // 10ms (100Hz)
+    // Minimum time between two readings in ms. 0 = as fast as the device answers.
+    // A new reading is only requested once the previous one has arrived.
+    refreshRate = 0
 
     /** Connect to the DP100 device. */
     async connect() {
@@ -91,15 +93,32 @@ export function DP100(Base) {
       this.device.addEventListener('disconnect', () => {
         console.warn('Device disconnected')
         this.device = null
-        clearInterval(this.updateLoop)
+        clearTimeout(this.updateLoop)
       })
       this.sendReport(FUNCTIONS.SYSTEM_INFO)
       this.sendReport(FUNCTIONS.DEVICE_INFO)
-      this.getBasicSettings().then(() => {
-        this.updateLoop = setInterval(() => {
-          this.sendReport(FUNCTIONS.BASIC_INFO)
-        }, this.refreshRate)
-      })
+      this.getBasicSettings().then(() => this.requestBasicInfo())
+    }
+
+    /** Ask the DP100 for a new reading. The reply triggers the next request. */
+    requestBasicInfo() {
+      clearTimeout(this.updateLoop)
+      if (!this.device) return
+      this.lastRequest = performance.now()
+      this.sendReport(FUNCTIONS.BASIC_INFO).catch((error) => console.warn('BASIC_INFO request failed', error))
+      // Safety net: if a reply gets lost, ask again instead of stalling.
+      this.updateLoop = setTimeout(() => this.requestBasicInfo(), 100)
+    }
+
+    /** Schedule the next reading, respecting refreshRate. */
+    scheduleBasicInfo() {
+      clearTimeout(this.updateLoop)
+      const wait = this.refreshRate - (performance.now() - this.lastRequest)
+      if (wait > 0) {
+        this.updateLoop = setTimeout(() => this.requestBasicInfo(), wait)
+      } else {
+        this.requestBasicInfo()
+      }
     }
 
     /**
@@ -222,6 +241,7 @@ export function DP100(Base) {
             outMode: contentView.getUint8(14),
             workSt: contentView.getUint8(15),
           })
+          this.scheduleBasicInfo()
           break
         case FUNCTIONS.BASIC_SET:
           if (contentView.byteLength === 1 && contentView.getUint8(0)) {
