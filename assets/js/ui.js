@@ -132,7 +132,8 @@ export class DP100Element extends DP100(LitElement) {
         'graph pOut'
         'controls controls';
       grid-template-columns: 1fr 420px;
-      grid-template-rows: 1fr 1fr 1fr auto;
+      /* minmax(0, …) lets the rows shrink, so the page never gets taller than the window */
+      grid-template-rows: repeat(3, minmax(0, 1fr)) auto;
       gap: 1rem;
       padding: 1rem;
       height: 100vh;
@@ -208,6 +209,16 @@ export class DP100Element extends DP100(LitElement) {
       gap: 0.25rem;
       margin-top: auto;
       margin-bottom: auto;
+    }
+
+    /* short screens: tighter cards so the readings still fit once the device is connected */
+    @media (max-height: 850px) {
+      .card {
+        padding: 0.75rem 1.25rem;
+      }
+      .main-value {
+        font-size: 2.5rem;
+      }
     }
 
     .unit {
