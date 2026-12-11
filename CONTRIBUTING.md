@@ -26,9 +26,23 @@ This project is based on the [WebHID](https://developer.mozilla.org/en-US/docs/W
 The Modbus implementation has been reverse-engineered from the Windows library (`ATK-DP100DLL(x64)_2.0.dll`),
 which can be found as part of the official software.
 
-If you want to contribute to this project, you can clone this repository and open the `index.html` file in your browser.
+If you want to contribute to this project, you can clone this repository and serve it locally,
+since ES modules don't load from `file://` URLs:
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+Then open <http://127.0.0.1:8000/> in a Chromium-based browser (Chrome, Edge, …); Firefox doesn't support WebHID.
 
 You will need to enable write mode on Linux, since most distributions default to readonly.
+A udev rule for the DP100 (USB ID `2e3c:af01`) does the trick; replug the device afterwards:
+
+```bash
+echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="2e3c", ATTRS{idProduct}=="af01", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/60-dp100.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
 You can find this and other useful tips in the [Chrome Dev Tips][dev-tips].
 
 [dev-tips]: https://developer.chrome.com/docs/capabilities/hid#dev-tips
