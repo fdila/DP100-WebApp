@@ -89,6 +89,19 @@ const grapOptions = {
   },
 }
 
+// Reading rate options: minimum time between readings in ms (0 = as fast as the device answers).
+const RATE_OPTIONS = [
+  { value: 0, label: 'Max (as fast as the device answers)' },
+  { value: 1000 / 300, label: '300 readings/s' },
+  { value: 5, label: '200 readings/s' },
+  { value: 10, label: '100 readings/s' },
+  { value: 20, label: '50 readings/s' },
+  { value: 50, label: '20 readings/s' },
+  { value: 100, label: '10 readings/s' },
+  { value: 1000, label: '1 reading/s' },
+]
+const RATE_STORAGE_KEY = 'dp100.refreshRate'
+
 export class DP100Element extends DP100(LitElement) {
   tHistory = []
   vHistory = []
@@ -102,6 +115,13 @@ export class DP100Element extends DP100(LitElement) {
     vMax: { type: Number, attribute: false, reflect: true },
     iMax: { type: Number, attribute: false, reflect: true },
     pMax: { type: Number, attribute: false, reflect: true },
+    recording: { type: Boolean, state: true },
+    sampleRate: { type: Number, state: true },
+    activePreset: { type: Number, attribute: false },
+    selectedPreset: { type: Number, attribute: false },
+    isPresetBusy: { type: Boolean, attribute: false },
+    presetStatus: { type: String, attribute: false },
+    presetValues: { type: Array, attribute: false },
   }
   static styles = css`
     :host {
@@ -238,6 +258,16 @@ export class DP100Element extends DP100(LitElement) {
       margin-bottom: 0.5rem;
     }
 
+    select {
+      background: light-dark(rgba(241, 245, 249, 0.8), rgba(15, 23, 42, 0.8));
+      border: 1px solid light-dark(#cbd5e1, #334155);
+      border-radius: 0.375rem;
+      padding: 0.5rem;
+      font: inherit;
+      color: inherit;
+      width: 100%;
+    }
+
     input[type='range'] {
       flex: 1;
       accent-color: currentColor;
@@ -298,7 +328,9 @@ export class DP100Element extends DP100(LitElement) {
     #reset {
       flex: 1;
     }
-
+    #record {
+      flex: 1;
+    }
     button {
       cursor: pointer;
       border: none;
@@ -399,6 +431,85 @@ export class DP100Element extends DP100(LitElement) {
       background-color: light-dark(#cbd5e1, #475569);
     }
 
+    .card-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    button.icon-button {
+      width: 2rem;
+      height: 2rem;
+      padding: 0.35rem;
+      border-radius: 0.5rem;
+      box-shadow: none;
+      flex: none;
+      margin-top: -0.4rem;
+    }
+
+    .icon-button svg {
+      width: 100%;
+      height: 100%;
+    }
+
+    dialog {
+      color: inherit;
+      background: light-dark(#ffffff, #1e293b);
+      border: 1px solid light-dark(#cbd5e1, #334155);
+      border-radius: 1rem;
+      padding: 0;
+      width: min(32rem, 90vw);
+      box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.25);
+    }
+
+    .dialog-body {
+      padding: 1.5rem;
+    }
+
+    dialog::backdrop {
+      background: rgb(15 23 42 / 0.5);
+      backdrop-filter: blur(2px);
+    }
+
+    .dialog-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 1rem;
+    }
+
+    .dialog-header h2 {
+      margin: 0;
+      font-size: 1.1rem;
+    }
+
+    .setting {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      padding: 1rem 0;
+      border-top: 1px solid light-dark(#e2e8f0, #334155);
+    }
+
+    .setting label {
+      font-weight: 600;
+    }
+
+    .setting .hint {
+      font-size: 0.85rem;
+      color: light-dark(#64748b, #94a3b8);
+    }
+
+    select {
+      background: light-dark(rgba(241, 245, 249, 0.8), rgba(15, 23, 42, 0.8));
+      border: 1px solid light-dark(#cbd5e1, #334155);
+      border-radius: 0.375rem;
+      padding: 0.4rem 0.5rem;
+      font-size: 1rem;
+      color: inherit;
+    }
+
     /* uPlot Legend Styling */
     .u-legend {
       display: flex !important;
@@ -433,13 +544,55 @@ export class DP100Element extends DP100(LitElement) {
     this.pMax = 0
     this.energy = 0
     this.timer = Date.now()
+    this.recording = false
+    this.sampleRate = 0
+    this.rateCount = 0
+    this.rateStart = performance.now()
+    this.recT = []
+    this.recV = []
+    this.recI = []
+    const savedRate = Number(localStorage.getItem(RATE_STORAGE_KEY))
+    if (RATE_OPTIONS.some((option) => option.value === savedRate)) {
+      this.refreshRate = savedRate
+    }
+    this.activePreset = null
+    this.selectedPreset = null
+    this.isPresetBusy = false
+    this.presetStatus = 'Choose a saved preset'
+    this.presetValues = []
+    // presets being read only to show their V and A, not to apply them
+    this.presetDisplayReads = []
   }
 
   render() {
     return html`
       <link href="https://cdn.jsdelivr.net/npm/uplot@1.6.31/dist/uPlot.min.css" rel="stylesheet" />
       <div id="graph-container" class="card">
-        <div class="label">Real-time Telemetry</div>
+        <div class="card-header">
+          <div class="label">
+            Real-time Telemetry${this.device && this.sampleRate ? ` · ${Math.round(this.sampleRate)} readings/s` : ''}
+          </div>
+          <button
+            class="btn-secondary icon-button"
+            title="Advanced settings"
+            aria-label="Advanced settings"
+            @click=${this.openAdvanced.bind(this)}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="12" cy="12" r="3"></circle>
+              <path
+                d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+              ></path>
+            </svg>
+          </button>
+        </div>
         <div id="graph"></div>
       </div>
 
@@ -608,8 +761,116 @@ export class DP100Element extends DP100(LitElement) {
             RESET STATS
           </button>
         </div>
+        <div id="record" class="control-card">
+          <div class="label">Data Logging</div>
+          <button
+            class="${this.recording ? 'btn-danger' : 'btn-secondary'}"
+            style="padding: 0.5rem; font-size: 1rem;"
+            ?disabled=${!this.device && !this.recording}
+            @click=${this.toggleRecording.bind(this)}
+          >
+            ${this.recording ? 'STOP RECORDING' : 'START RECORDING'}
+          </button>
+        </div>
       </div>
+
+      ${this.renderAdvanced()}
     `
+  }
+
+  /** Advanced settings window. Add new settings as extra .setting blocks. */
+  renderAdvanced() {
+    return html`
+      <dialog id="advanced" @click=${this.closeAdvancedOnBackdrop.bind(this)}>
+        <div class="dialog-body">
+        <div class="dialog-header">
+          <h2>Advanced settings</h2>
+          <button class="btn-secondary icon-button" aria-label="Close" @click=${this.closeAdvanced.bind(this)}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+
+        <div class="setting">
+          <label for="refresh-rate">Reading rate</label>
+          <select id="refresh-rate" @change=${this.changeRefreshRate.bind(this)}>
+            ${RATE_OPTIONS.map(
+              (option) =>
+                html`<option value=${option.value} ?selected=${option.value === this.refreshRate}>
+                  ${option.label}
+                </option>`,
+            )}
+          </select>
+          <span class="hint">
+            How often the app reads voltage and current. Applies to the graph and to recordings.
+            ${this.device && this.sampleRate ? html`Currently: <strong>${Math.round(this.sampleRate)} readings/s</strong>.` : ''}
+          </span>
+        </div>
+
+        <div class="setting">
+          <label for="preset-select">Preset</label>
+          <select
+            id="preset-select"
+            .value=${this.selectedPreset === null ? '' : String(this.selectedPreset)}
+            @change=${this.selectPreset.bind(this)}
+            aria-describedby="preset-status"
+          >
+            <option value="">Select preset</option>
+            ${Array.from({ length: 10 }, (_, index) => {
+              const preset = this.presetValues[index]
+              const values = preset ? `: ${preset.vo_set.toFixed(2)} V, ${preset.io_set.toFixed(3)} A` : ''
+              return html`<option value="${index}">Preset ${index}${values}</option>`
+            })}
+          </select>
+          <button
+            class="btn-secondary"
+            style="padding: 0.5rem; font-size: 1rem;"
+            @click=${this.savePreset.bind(this)}
+            ?disabled=${!this.device || !this.settings || this.selectedPreset === null || this.isPresetBusy}
+          >
+            Save preset
+          </button>
+          <small id="preset-status" class="hint" aria-live="polite">${this.presetStatus}</small>
+        </div>
+        </div>
+      </dialog>
+    `
+  }
+
+  openAdvanced() {
+    this.requestUpdate() // make sure the dialog shows the current values
+    this.shadowRoot.querySelector('#advanced').showModal()
+    this.readPresetsForDisplay(Array.from({ length: 10 }, (_, index) => index))
+  }
+
+  /** Read presets one after the other, only to show their values (they are not applied). */
+  async readPresetsForDisplay(indexes) {
+    if (!this.device || this.isPresetBusy || indexes.length === 0) return
+    this.presetDisplayReads = [...indexes]
+    this.isPresetBusy = true
+    try {
+      await this.getBasicPreset(this.presetDisplayReads[0])
+    } catch (error) {
+      console.error('Failed to read DP100 presets', error)
+      this.presetDisplayReads = []
+      this.isPresetBusy = false
+    }
+  }
+
+  closeAdvanced() {
+    this.shadowRoot.querySelector('#advanced').close()
+  }
+
+  closeAdvancedOnBackdrop(event) {
+    // a click on the dialog element itself (not its content) is a click on the backdrop
+    if (event.target === event.currentTarget) this.closeAdvanced()
+  }
+
+  changeRefreshRate(event) {
+    this.refreshRate = Number(event.target.value)
+    localStorage.setItem(RATE_STORAGE_KEY, this.refreshRate)
   }
 
   renderMode() {
@@ -674,6 +935,7 @@ export class DP100Element extends DP100(LitElement) {
     this.shadowRoot.querySelectorAll('input').forEach((input) => {
       input.disabled = !this.device
     })
+    this.shadowRoot.querySelector('#preset-select').disabled = !this.device || this.isPresetBusy
     if (changedProperties.has('settings') && this.graph && this.settings) {
       const ovp = parseFloat(this.settings.ovp_set) || 30
       const ocp = parseFloat(this.settings.ocp_set) || 5
@@ -703,12 +965,173 @@ export class DP100Element extends DP100(LitElement) {
     this.setBasicSettings({ ocp_set: event.target.value })
   }
 
+  async selectPreset(event) {
+    if (event.target.value === '') {
+      return
+    }
+    const index = Number(event.target.value)
+    this.selectedPreset = index
+    this.isPresetBusy = true
+    this.presetStatus = `Loading preset ${index}…`
+    try {
+      await this.getBasicPreset(index)
+    } catch (error) {
+      console.error('Failed to load DP100 preset', error)
+      this.isPresetBusy = false
+      this.presetStatus = `Failed to load preset ${index}: ${error.message}`
+    }
+  }
+
+  async savePreset() {
+    if (this.selectedPreset === null || !this.settings || !this.device || this.isPresetBusy) {
+      return
+    }
+    if (this.settingsQueue.length > 0) {
+      this.presetStatus = 'Wait for pending setting updates before saving'
+      return
+    }
+    const index = this.selectedPreset
+    this.isPresetBusy = true
+    this.presetStatus = `Saving preset ${index}…`
+    try {
+      await this.saveBasicPreset(index, this.settings)
+    } catch (error) {
+      console.error('Failed to save DP100 preset', error)
+      this.isPresetBusy = false
+      this.presetStatus = `Failed to save preset ${index}: ${error.message}`
+    }
+  }
+
+  async receiveBasicPreset(preset) {
+    super.receiveBasicPreset(preset)
+    const presetValues = [...this.presetValues]
+    presetValues[preset.index] = preset
+    this.presetValues = presetValues
+
+    if (this.presetDisplayReads[0] === preset.index) {
+      this.presetDisplayReads.shift()
+      if (this.presetDisplayReads.length === 0) {
+        this.isPresetBusy = false
+        return
+      }
+      try {
+        await this.getBasicPreset(this.presetDisplayReads[0])
+      } catch (error) {
+        console.error('Failed to read DP100 presets', error)
+        this.presetDisplayReads = []
+        this.isPresetBusy = false
+      }
+      return
+    }
+
+    this.presetStatus = `Applying preset ${preset.index}…`
+    try {
+      await this.setBasicPreset(preset.index, preset)
+    } catch (error) {
+      console.error('Failed to apply DP100 preset', error)
+      this.isPresetBusy = false
+      this.presetStatus = `Failed to apply preset ${preset.index}: ${error.message}`
+    }
+  }
+
+  receivePresetActivated(index) {
+    super.receivePresetActivated(index)
+    this.activePreset = index
+    this.selectedPreset = index
+    this.isPresetBusy = false
+    this.presetStatus = `Preset ${index} selected`
+  }
+
+  receiveActivePreset(index) {
+    super.receiveActivePreset(index)
+    if (!Number.isInteger(index) || index < 0 || index > 9) {
+      console.warn('DP100 returned an invalid active preset index', index)
+      return
+    }
+    this.activePreset = index
+    this.selectedPreset = index
+    this.presetStatus = `Preset ${index} active`
+  }
+
+  receivePresetSaved(index) {
+    super.receivePresetSaved(index)
+    this.isPresetBusy = false
+    this.presetStatus = `Preset ${index} saved`
+    this.readPresetsForDisplay([index])
+  }
+
+  receiveBasicSetFailure(pending) {
+    super.receiveBasicSetFailure(pending)
+    this.isPresetBusy = false
+    if (pending.savedPresetIndex !== undefined) {
+      this.presetStatus = `Failed to save preset ${pending.savedPresetIndex}`
+    } else if (pending.presetIndex !== undefined) {
+      this.presetStatus = `Failed to activate preset ${pending.presetIndex}`
+    }
+  }
+
   reset() {
     this.energy = 0
     this.timer = Date.now()
     this.vMax = 0
     this.iMax = 0
     this.pMax = 0
+  }
+
+  async toggleRecording() {
+    if (!this.recording) {
+      this.recT = []
+      this.recV = []
+      this.recI = []
+      this.recording = true
+      return
+    }
+
+    // Samples keep being recorded while the save dialog is open.
+    // Cancelling the dialog leaves the recording running, so nothing is lost.
+    const now = new Date()
+    const localTime = new Date(now - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 19)
+    const suggestedName = `dp100-${localTime.replace(/[:T]/g, '-')}.csv`
+    let handle
+    if ('showSaveFilePicker' in globalThis) {
+      try {
+        handle = await globalThis.showSaveFilePicker({
+          suggestedName,
+          types: [{ description: 'CSV file', accept: { 'text/csv': ['.csv'] } }],
+        })
+      } catch (error) {
+        if (error.name === 'AbortError') return
+        throw error
+      }
+    }
+
+    this.recording = false
+    const blob = this.recordingToCSV()
+    if (handle) {
+      const writable = await handle.createWritable()
+      await writable.write(blob)
+      await writable.close()
+    } else {
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = suggestedName
+      link.click()
+      URL.revokeObjectURL(link.href)
+    }
+  }
+
+  recordingToCSV() {
+    const t0 = this.recT[0] ?? 0
+    const lines = ['timestamp,elapsed_s,voltage_V,current_A,power_W\n']
+    for (let n = 0; n < this.recT.length; n++) {
+      const t = this.recT[n],
+        v = this.recV[n],
+        i = this.recI[n]
+      lines.push(
+        `${new Date(t).toISOString()},${((t - t0) / 1000).toFixed(3)},${v.toFixed(3)},${i.toFixed(3)},${(v * i).toFixed(4)}\n`,
+      )
+    }
+    return new Blob(lines, { type: 'text/csv' })
   }
 
   firstUpdated() {
@@ -740,17 +1163,39 @@ export class DP100Element extends DP100(LitElement) {
     this.energy += (vOut * iOut * (Date.now() - this.timer)) / 1000 / 3600
     this.timer = Date.now()
 
-    this.tHistory.push(Date.now() / 1000) // uplot uses seconds
+    this.rateCount++
+    const sinceRate = performance.now() - this.rateStart
+    if (sinceRate >= 1000) {
+      this.sampleRate = (this.rateCount * 1000) / sinceRate
+      this.rateCount = 0
+      this.rateStart = performance.now()
+    }
+
+    if (this.recording) {
+      this.recT.push(Date.now())
+      this.recV.push(vOut)
+      this.recI.push(iOut)
+    }
+
+    const now = Date.now() / 1000 // uplot uses seconds
+    this.tHistory.push(now)
     this.vHistory.push(vOut)
     this.iHistory.push(iOut)
     this.pHistory.push(vOut * iOut)
-    if (this.vHistory.length > (30 * 1000) / this.refreshRate) {
+    // keep the last 30 seconds, however fast the readings come in
+    while (now - this.tHistory[0] > 30) {
       this.tHistory.shift()
       this.vHistory.shift()
       this.iHistory.shift()
       this.pHistory.shift()
     }
-    this.graph.setData([this.tHistory, this.vHistory, this.iHistory, this.pHistory])
+    // redraw the graph at most once per screen frame
+    if (!this.graphRedraw) {
+      this.graphRedraw = requestAnimationFrame(() => {
+        this.graphRedraw = null
+        this.graph.setData([this.tHistory, this.vHistory, this.iHistory, this.pHistory])
+      })
+    }
   }
 }
 
