@@ -102,6 +102,9 @@ const RATE_OPTIONS = [
 ]
 const RATE_STORAGE_KEY = 'dp100.refreshRate'
 
+// Give up on reading a preset for the dropdown if the device doesn't answer within this time, in ms.
+const PRESET_READ_TIMEOUT = 2000
+
 export class DP100Element extends DP100(LitElement) {
   tHistory = []
   vHistory = []
@@ -132,7 +135,8 @@ export class DP100Element extends DP100(LitElement) {
         'graph pOut'
         'controls controls';
       grid-template-columns: 1fr 420px;
-      grid-template-rows: 1fr 1fr 1fr auto;
+      /* minmax(0, …) lets the rows shrink, so the page never gets taller than the window */
+      grid-template-rows: repeat(3, minmax(0, 1fr)) auto;
       gap: 1rem;
       padding: 1rem;
       height: 100vh;
@@ -208,6 +212,16 @@ export class DP100Element extends DP100(LitElement) {
       gap: 0.25rem;
       margin-top: auto;
       margin-bottom: auto;
+    }
+
+    /* short screens: tighter cards so the readings still fit once the device is connected */
+    @media (max-height: 850px) {
+      .card {
+        padding: 0.75rem 1.25rem;
+      }
+      .main-value {
+        font-size: 2.5rem;
+      }
     }
 
     .unit {
@@ -850,13 +864,31 @@ export class DP100Element extends DP100(LitElement) {
     if (!this.device || this.isPresetBusy || indexes.length === 0) return
     this.presetDisplayReads = [...indexes]
     this.isPresetBusy = true
+    this.armPresetReadTimeout()
     try {
       await this.getBasicPreset(this.presetDisplayReads[0])
     } catch (error) {
       console.error('Failed to read DP100 presets', error)
+      clearTimeout(this.presetReadTimer)
       this.presetDisplayReads = []
       this.isPresetBusy = false
     }
+  }
+
+  armPresetReadTimeout() {
+    clearTimeout(this.presetReadTimer)
+    this.presetReadTimer = setTimeout(() => this.presetReadTimedOut(), PRESET_READ_TIMEOUT)
+  }
+
+  /** The device didn't answer a preset read: unlock the dropdown instead of waiting forever. */
+  presetReadTimedOut() {
+    const index = this.presetDisplayReads[0]
+    // forget the unanswered request, so later replies are matched to the right request
+    const stale = this.pendingPresetQueries.findIndex((query) => query.index === index)
+    if (stale !== -1) this.pendingPresetQueries.splice(stale, 1)
+    this.presetDisplayReads = []
+    this.isPresetBusy = false
+    this.presetStatus = `Couldn't read preset ${index}: the device didn't answer.`
   }
 
   closeAdvanced() {
@@ -1011,13 +1043,16 @@ export class DP100Element extends DP100(LitElement) {
     if (this.presetDisplayReads[0] === preset.index) {
       this.presetDisplayReads.shift()
       if (this.presetDisplayReads.length === 0) {
+        clearTimeout(this.presetReadTimer)
         this.isPresetBusy = false
         return
       }
+      this.armPresetReadTimeout()
       try {
         await this.getBasicPreset(this.presetDisplayReads[0])
       } catch (error) {
         console.error('Failed to read DP100 presets', error)
+        clearTimeout(this.presetReadTimer)
         this.presetDisplayReads = []
         this.isPresetBusy = false
       }
