@@ -117,6 +117,11 @@ export class DP100Element extends DP100(LitElement) {
     pMax: { type: Number, attribute: false, reflect: true },
     recording: { type: Boolean, state: true },
     sampleRate: { type: Number, state: true },
+    activePreset: { type: Number, attribute: false },
+    selectedPreset: { type: Number, attribute: false },
+    isPresetBusy: { type: Boolean, attribute: false },
+    presetStatus: { type: String, attribute: false },
+    presetValues: { type: Array, attribute: false },
   }
   static styles = css`
     :host {
@@ -253,6 +258,16 @@ export class DP100Element extends DP100(LitElement) {
       margin-bottom: 0.5rem;
     }
 
+    select {
+      background: light-dark(rgba(241, 245, 249, 0.8), rgba(15, 23, 42, 0.8));
+      border: 1px solid light-dark(#cbd5e1, #334155);
+      border-radius: 0.375rem;
+      padding: 0.5rem;
+      font: inherit;
+      color: inherit;
+      width: 100%;
+    }
+
     input[type='range'] {
       flex: 1;
       accent-color: currentColor;
@@ -316,7 +331,6 @@ export class DP100Element extends DP100(LitElement) {
     #record {
       flex: 1;
     }
-
     button {
       cursor: pointer;
       border: none;
@@ -541,6 +555,13 @@ export class DP100Element extends DP100(LitElement) {
     if (RATE_OPTIONS.some((option) => option.value === savedRate)) {
       this.refreshRate = savedRate
     }
+    this.activePreset = null
+    this.selectedPreset = null
+    this.isPresetBusy = false
+    this.presetStatus = 'Choose a saved preset'
+    this.presetValues = []
+    // presets being read only to show their V and A, not to apply them
+    this.presetDisplayReads = []
   }
 
   render() {
@@ -787,6 +808,32 @@ export class DP100Element extends DP100(LitElement) {
             ${this.device && this.sampleRate ? html`Currently: <strong>${Math.round(this.sampleRate)} readings/s</strong>.` : ''}
           </span>
         </div>
+
+        <div class="setting">
+          <label for="preset-select">Preset</label>
+          <select
+            id="preset-select"
+            .value=${this.selectedPreset === null ? '' : String(this.selectedPreset)}
+            @change=${this.selectPreset.bind(this)}
+            aria-describedby="preset-status"
+          >
+            <option value="">Select preset</option>
+            ${Array.from({ length: 10 }, (_, index) => {
+              const preset = this.presetValues[index]
+              const values = preset ? `: ${preset.vo_set.toFixed(2)} V, ${preset.io_set.toFixed(3)} A` : ''
+              return html`<option value="${index}">Preset ${index}${values}</option>`
+            })}
+          </select>
+          <button
+            class="btn-secondary"
+            style="padding: 0.5rem; font-size: 1rem;"
+            @click=${this.savePreset.bind(this)}
+            ?disabled=${!this.device || !this.settings || this.selectedPreset === null || this.isPresetBusy}
+          >
+            Save preset
+          </button>
+          <small id="preset-status" class="hint" aria-live="polite">${this.presetStatus}</small>
+        </div>
         </div>
       </dialog>
     `
@@ -795,6 +842,21 @@ export class DP100Element extends DP100(LitElement) {
   openAdvanced() {
     this.requestUpdate() // make sure the dialog shows the current values
     this.shadowRoot.querySelector('#advanced').showModal()
+    this.readPresetsForDisplay(Array.from({ length: 10 }, (_, index) => index))
+  }
+
+  /** Read presets one after the other, only to show their values (they are not applied). */
+  async readPresetsForDisplay(indexes) {
+    if (!this.device || this.isPresetBusy || indexes.length === 0) return
+    this.presetDisplayReads = [...indexes]
+    this.isPresetBusy = true
+    try {
+      await this.getBasicPreset(this.presetDisplayReads[0])
+    } catch (error) {
+      console.error('Failed to read DP100 presets', error)
+      this.presetDisplayReads = []
+      this.isPresetBusy = false
+    }
   }
 
   closeAdvanced() {
@@ -873,6 +935,7 @@ export class DP100Element extends DP100(LitElement) {
     this.shadowRoot.querySelectorAll('input').forEach((input) => {
       input.disabled = !this.device
     })
+    this.shadowRoot.querySelector('#preset-select').disabled = !this.device || this.isPresetBusy
     if (changedProperties.has('settings') && this.graph && this.settings) {
       const ovp = parseFloat(this.settings.ovp_set) || 30
       const ocp = parseFloat(this.settings.ocp_set) || 5
@@ -900,6 +963,111 @@ export class DP100Element extends DP100(LitElement) {
 
   changeOverCurrentProtection(event) {
     this.setBasicSettings({ ocp_set: event.target.value })
+  }
+
+  async selectPreset(event) {
+    if (event.target.value === '') {
+      return
+    }
+    const index = Number(event.target.value)
+    this.selectedPreset = index
+    this.isPresetBusy = true
+    this.presetStatus = `Loading preset ${index}…`
+    try {
+      await this.getBasicPreset(index)
+    } catch (error) {
+      console.error('Failed to load DP100 preset', error)
+      this.isPresetBusy = false
+      this.presetStatus = `Failed to load preset ${index}: ${error.message}`
+    }
+  }
+
+  async savePreset() {
+    if (this.selectedPreset === null || !this.settings || !this.device || this.isPresetBusy) {
+      return
+    }
+    if (this.settingsQueue.length > 0) {
+      this.presetStatus = 'Wait for pending setting updates before saving'
+      return
+    }
+    const index = this.selectedPreset
+    this.isPresetBusy = true
+    this.presetStatus = `Saving preset ${index}…`
+    try {
+      await this.saveBasicPreset(index, this.settings)
+    } catch (error) {
+      console.error('Failed to save DP100 preset', error)
+      this.isPresetBusy = false
+      this.presetStatus = `Failed to save preset ${index}: ${error.message}`
+    }
+  }
+
+  async receiveBasicPreset(preset) {
+    super.receiveBasicPreset(preset)
+    const presetValues = [...this.presetValues]
+    presetValues[preset.index] = preset
+    this.presetValues = presetValues
+
+    if (this.presetDisplayReads[0] === preset.index) {
+      this.presetDisplayReads.shift()
+      if (this.presetDisplayReads.length === 0) {
+        this.isPresetBusy = false
+        return
+      }
+      try {
+        await this.getBasicPreset(this.presetDisplayReads[0])
+      } catch (error) {
+        console.error('Failed to read DP100 presets', error)
+        this.presetDisplayReads = []
+        this.isPresetBusy = false
+      }
+      return
+    }
+
+    this.presetStatus = `Applying preset ${preset.index}…`
+    try {
+      await this.setBasicPreset(preset.index, preset)
+    } catch (error) {
+      console.error('Failed to apply DP100 preset', error)
+      this.isPresetBusy = false
+      this.presetStatus = `Failed to apply preset ${preset.index}: ${error.message}`
+    }
+  }
+
+  receivePresetActivated(index) {
+    super.receivePresetActivated(index)
+    this.activePreset = index
+    this.selectedPreset = index
+    this.isPresetBusy = false
+    this.presetStatus = `Preset ${index} selected`
+  }
+
+  receiveActivePreset(index) {
+    super.receiveActivePreset(index)
+    if (!Number.isInteger(index) || index < 0 || index > 9) {
+      console.warn('DP100 returned an invalid active preset index', index)
+      return
+    }
+    this.activePreset = index
+    this.selectedPreset = index
+    this.presetStatus = `Preset ${index} active`
+  }
+
+  receivePresetSaved(index) {
+    super.receivePresetSaved(index)
+    this.isPresetBusy = false
+    this.presetStatus = `Preset ${index} saved`
+    this.readPresetsForDisplay([index])
+  }
+
+  receiveBasicSetFailure(pending) {
+    super.receiveBasicSetFailure(pending)
+    this.isPresetBusy = false
+    if (pending.savedPresetIndex !== undefined) {
+      this.presetStatus = `Failed to save preset ${pending.savedPresetIndex}`
+    } else if (pending.presetIndex !== undefined) {
+      this.presetStatus = `Failed to activate preset ${pending.presetIndex}`
+    }
   }
 
   reset() {

@@ -48,6 +48,8 @@ const MAGIC_BYTES = Object.freeze({
   OUTPUT: 0x20, // 32
   SETTING: 0x40, // 64
   READ: 0x80, // 128
+  MODIFY: 0x40,
+  MODIFY_AND_ACTIVATE: 0xa0,
 })
 
 /** DP100 device class.
@@ -79,6 +81,7 @@ const MAGIC_BYTES = Object.freeze({
 export function DP100(Base) {
   return class extends Base {
     settingsQueue = []
+    pendingPresetQueries = []
     // Minimum time between two readings in ms. 0 = as fast as the device answers.
     // A new reading is only requested once the previous one has arrived.
     refreshRate = 0
@@ -152,7 +155,92 @@ export function DP100(Base) {
     }
 
     async getBasicSettings() {
-      await this.sendReport(FUNCTIONS.BASIC_SET, new Uint8Array([MAGIC_BYTES.READ]), 0)
+      const query = { type: 'active' }
+      this.pendingPresetQueries.push(query)
+      try {
+        await this.sendReport(FUNCTIONS.BASIC_SET, new Uint8Array([MAGIC_BYTES.READ]), 0)
+      } catch (error) {
+        const queryIndex = this.pendingPresetQueries.indexOf(query)
+        if (queryIndex !== -1) {
+          this.pendingPresetQueries.splice(queryIndex, 1)
+        }
+        throw error
+      }
+    }
+
+    async getBasicPreset(index) {
+      if (!Number.isInteger(index) || index < 0 || index > 9) {
+        throw new RangeError('Preset index must be between 0 and 9')
+      }
+      const query = { index }
+      this.pendingPresetQueries.push(query)
+      try {
+        await this.sendReport(FUNCTIONS.BASIC_SET, new Uint8Array([index]), 0)
+      } catch (error) {
+        const queryIndex = this.pendingPresetQueries.indexOf(query)
+        if (queryIndex !== -1) {
+          this.pendingPresetQueries.splice(queryIndex, 1)
+        }
+        throw error
+      }
+    }
+
+    async setBasicPreset(index, preset) {
+      if (!Number.isInteger(index) || index < 0 || index > 9) {
+        throw new RangeError('Preset index must be between 0 and 9')
+      }
+      const basicSet = this.serializeBasicPreset(preset)
+      const out = new Uint8Array(10)
+      const outDv = new DataView(out.buffer, out.byteOffset, out.length)
+      outDv.setUint8(0, MAGIC_BYTES.MODIFY_AND_ACTIVATE | index)
+      this.writeBasicPreset(outDv, basicSet)
+
+      const pending = { settings: basicSet, presetIndex: index }
+      await this.sendBasicPreset(out, pending)
+    }
+
+    async saveBasicPreset(index, preset) {
+      if (!Number.isInteger(index) || index < 0 || index > 9) {
+        throw new RangeError('Preset index must be between 0 and 9')
+      }
+      const basicSet = this.serializeBasicPreset(preset)
+      const out = new Uint8Array(10)
+      const outDv = new DataView(out.buffer, out.byteOffset, out.byteLength)
+      outDv.setUint8(0, MAGIC_BYTES.MODIFY | index)
+      this.writeBasicPreset(outDv, basicSet)
+
+      await this.sendBasicPreset(out, { savedPresetIndex: index })
+    }
+
+    serializeBasicPreset(preset) {
+      return {
+        state: preset.state,
+        vo_set: preset.vo_set,
+        io_set: preset.io_set,
+        ovp_set: preset.ovp_set,
+        ocp_set: preset.ocp_set,
+      }
+    }
+
+    writeBasicPreset(outDv, basicSet) {
+      outDv.setUint8(1, basicSet.state)
+      outDv.setUint16(2, basicSet.vo_set * 1000, true)
+      outDv.setUint16(4, basicSet.io_set * 1000, true)
+      outDv.setUint16(6, basicSet.ovp_set * 1000, true)
+      outDv.setUint16(8, basicSet.ocp_set * 1000, true)
+    }
+
+    async sendBasicPreset(out, pending) {
+      this.settingsQueue.push(pending)
+      try {
+        await this.sendReport(FUNCTIONS.BASIC_SET, out, 0)
+      } catch (error) {
+        const pendingIndex = this.settingsQueue.indexOf(pending)
+        if (pendingIndex !== -1) {
+          this.settingsQueue.splice(pendingIndex, 1)
+        }
+        throw error
+      }
     }
 
     async setBasicOutput({ state, vo_set, io_set }) {
@@ -171,7 +259,7 @@ export function DP100(Base) {
           }).filter(([k, v]) => v !== undefined),
         ),
       }
-      this.settingsQueue.push(basicSet)
+      this.settingsQueue.push({ settings: basicSet })
       const out = new Uint8Array(10)
       const outDv = new DataView(out.buffer, out.byteOffset, out.length)
       outDv.setUint8(0, MAGIC_BYTES.OUTPUT)
@@ -196,7 +284,7 @@ export function DP100(Base) {
           }).filter(([k, v]) => v !== undefined),
         ),
       }
-      this.settingsQueue.push(basicSet)
+      this.settingsQueue.push({ settings: basicSet })
       const out = new Uint8Array(10)
       const outDv = new DataView(out.buffer, out.byteOffset, out.length)
       outDv.setUint8(0, MAGIC_BYTES.SETTING)
@@ -244,18 +332,44 @@ export function DP100(Base) {
           this.scheduleBasicInfo()
           break
         case FUNCTIONS.BASIC_SET:
-          if (contentView.byteLength === 1 && contentView.getUint8(0)) {
-            this.settings = this.settingsQueue.pop()
+          if (contentView.byteLength === 1) {
+            const pending = this.settingsQueue.shift()
+            if (pending === undefined) {
+              console.warn('Received BASIC_SET acknowledgement without a pending update')
+              break
+            }
+            if (contentView.getUint8(0) === 1) {
+              if (pending.settings !== undefined) {
+                this.settings = pending.settings
+              }
+              if (pending.presetIndex !== undefined) {
+                this.receivePresetActivated(pending.presetIndex)
+              }
+              if (pending.savedPresetIndex !== undefined) {
+                this.receivePresetSaved(pending.savedPresetIndex)
+              }
+            } else {
+              this.receiveBasicSetFailure(pending)
+            }
             break
           }
-          this.receiveBasicSettings({
+          const basicSettings = {
             ack: contentView.getUint8(0),
             state: contentView.getUint8(1),
             vo_set: contentView.getUint16(2, true) / 1000,
             io_set: contentView.getUint16(4, true) / 1000,
             ovp_set: contentView.getUint16(6, true) / 1000,
             ocp_set: contentView.getUint16(8, true) / 1000,
-          })
+          }
+          const query = this.pendingPresetQueries.shift()
+          if (query?.type === 'active') {
+            this.receiveBasicSettings(basicSettings)
+            this.receiveActivePreset(basicSettings.ack)
+          } else if (query === undefined) {
+            this.receiveBasicSettings(basicSettings)
+          } else {
+            this.receiveBasicPreset({ index: query.index, ...basicSettings })
+          }
           break
         case FUNCTIONS.SYSTEM_INFO:
           this.receiveSystemInfo({
@@ -314,6 +428,26 @@ export function DP100(Base) {
     receiveBasicSettings({ ack, state, vo_set, io_set, ovp_set, ocp_set }) {
       console.info('receiveBasicSettings', { ack, state, vo_set, io_set, ovp_set, ocp_set })
       this.settings = { state, vo_set, io_set, ovp_set, ocp_set }
+    }
+
+    receiveBasicPreset(preset) {
+      console.info('receiveBasicPreset', preset)
+    }
+
+    receivePresetActivated(index) {
+      console.info('receivePresetActivated', index)
+    }
+
+    receiveActivePreset(index) {
+      console.info('receiveActivePreset', index)
+    }
+
+    receivePresetSaved(index) {
+      console.info('receivePresetSaved', index)
+    }
+
+    receiveBasicSetFailure(pending) {
+      console.error('DP100 rejected BASIC_SET update', pending)
     }
 
     /** Handle system info from the DP100
